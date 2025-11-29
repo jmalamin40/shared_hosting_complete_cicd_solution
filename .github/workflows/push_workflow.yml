@@ -1,0 +1,187 @@
+name: Deploy NodeJS, NextJS, React App to cPanel
+
+on:
+  push:
+    branches:
+      - production
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build Next.js project
+        run: |
+          export NEXT_TELEMETRY_DISABLED=1
+          npm run build
+
+      - name: Build Admin app
+        run: |
+          echo "Building admin app..."
+          cd admin
+          npm install
+          npm run build
+          echo "✅ Admin build completed"
+          ls -lh dist/
+
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -p 25552 -H 198.0.0.1 >> ~/.ssh/known_hosts
+
+      - name: Create deployment tarball
+        run: |
+          set -e
+
+          echo "Preparing tar exclude list..."
+          cat <<EOF > /tmp/tar-exclude.txt
+          node_modules
+          api/node_modules
+          admin/node_modules
+          admin/dist
+          .git
+          .github
+          .next/cache
+          .env.local
+          .env*.local
+          api/.env
+          *.log
+          .DS_Store
+          deploy.tar.gz
+          admin-deploy.tar.gz
+          EOF
+
+          echo "Creating tarball..."
+          tar \
+            --warning=no-file-changed \
+            --ignore-failed-read \
+            --exclude-from=/tmp/tar-exclude.txt \
+            -czf deploy.tar.gz .
+
+          TAR_EXIT=$?
+          if [ $TAR_EXIT -gt 1 ]; then
+            echo "Tar failed with exit code: $TAR_EXIT"
+            exit 1
+          fi
+
+          ls -lh deploy.tar.gz
+
+      - name: Create admin deployment tarball
+        run: |
+          echo "Creating admin tarball..."
+          cd admin/dist
+          tar -czf ../../admin-deploy.tar.gz .
+          cd ../..
+          ls -lh admin-deploy.tar.gz
+
+      - name: Upload tarball to server
+        run: |
+          echo "Uploading tarball..."
+          scp -P 25552 deploy.tar.gz user@198.0.0.1:/tmp/
+
+      - name: Upload admin tarball to server
+        run: |
+          echo "Uploading admin tarball..."
+          scp -P 25552 admin-deploy.tar.gz user@198.0.0.1:/tmp/
+
+      - name: Deploy on cPanel server
+        run: |
+          echo "Starting remote deployment..."
+
+          ssh -p 25552 user@198.0.0.1 << 'EOF'
+          set -e
+
+          APP_DIR="/home/user/domains/domain.com/public_html"
+          API_DIR="/home/user/domains/domain.com/api"
+
+          echo "Moving to app directory..."
+          cd $APP_DIR
+
+          echo "Extracting upload..."
+          tar -xzf /tmp/deploy.tar.gz --exclude='admin'
+
+          echo "Cleaning tar file..."
+          rm -f /tmp/deploy.tar.gz
+
+          # Deploy Admin app
+          echo "Deploying Admin app..."
+          ADMIN_DIR="/home/user/domains/admin.domain.com/public_html"
+          mkdir -p $ADMIN_DIR
+          
+          echo "Extracting admin files..."
+          cd $ADMIN_DIR
+          tar -xzf /tmp/admin-deploy.tar.gz
+          rm -f /tmp/admin-deploy.tar.gz
+          
+          echo "✅ Admin app deployed to $ADMIN_DIR"
+
+          # Deploy API
+          echo "Deploying API..."
+          if [ -d "$APP_DIR/api" ]; then
+            echo "Setting up API directory..."
+            mkdir -p $API_DIR
+            
+            # Backup existing .env if it exists
+            if [ -f "$API_DIR/.env" ]; then
+              cp $API_DIR/.env $API_DIR/.env.backup
+              echo "✅ Backed up existing API .env file"
+            fi
+            
+            echo "Copying API files..."
+            # Copy all API files
+            cp -r $APP_DIR/api/* $API_DIR/ 2>/dev/null || true
+            
+            # Restore .env backup if it existed
+            if [ -f "$API_DIR/.env.backup" ]; then
+              mv $API_DIR/.env.backup $API_DIR/.env
+              echo "✅ Restored API .env file"
+            elif [ ! -f "$API_DIR/.env" ]; then
+              echo "⚠️ API .env file not found - configure database credentials in $API_DIR/.env"
+            fi
+            
+            echo "Installing API dependencies..."
+            cd $API_DIR
+            npm install --production
+            
+            echo "Restarting API..."
+            cloudlinux-selector restart \
+              --user user \
+              --interpreter nodejs \
+              --app-root $API_DIR \
+              --json || echo "⚠️ API restart failed - ensure API is configured in CloudLinux"
+          else
+            echo "⚠️ API directory not found in deployment - skipping API deployment"
+          fi
+
+          # Deploy Next.js app
+          echo "Installing Next.js production dependencies..."
+          cd $APP_DIR
+          npm install --production
+
+          echo "Restarting Next.js app..."
+          cloudlinux-selector restart \
+            --user user \
+            --interpreter nodejs \
+            --app-root $APP_DIR \
+            --json
+
+          echo "✅ Deployment completed successfully"
+          EOF
+
+      - name: Cleanup
+        run: |
+          rm -f deploy.tar.gz admin-deploy.tar.gz
+          echo "✅ Cleanup completed"
